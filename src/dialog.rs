@@ -557,6 +557,20 @@ mod measured_tests {
         let question = "Choose a region?\n1. us-east-1\n2. us-west-2\n";
         assert!(parse(question).is_err());
 
+        // Non-approval prompt that still contains "requires approval" and an allowlisted tool
+        // must fail at the options check (Continue/Cancel != Yes/Trust/No), not the tool check.
+        let allowlisted_auth = "\
+Authentication requires approval
+shell → login
+❯ Continue
+  Cancel
+";
+        let err = parse(allowlisted_auth).unwrap_err();
+        assert!(
+            !err.contains("unsupported tool") && !err.contains("no dialog"),
+            "expected layout/options refusal, got: {err}"
+        );
+
         let auth_prompt = "\
 Authentication requires approval
 auth → login
