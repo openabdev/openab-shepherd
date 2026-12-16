@@ -1635,7 +1635,7 @@ try to update itself at run time).
   from screen text, for the pane's agent. Kiro dialogs were measured on kiro-cli 3.3.0
   (V3 engine); shell dialogs were also measured on 3.1.0. Devin
   is tested against the layouts measured on Devin CLI 3000.12.43 and 3000.12.57 for shell commands
-  (`Allow once` / `Always allow` / `Deny` rows). OpenCode v2.2.7 is tested against its
+  (`Allow` with scope selector / `Bypass mode` / `Deny` rows). OpenCode v2.2.7 is tested against its
   measured `△ Permission required` layout (`$ <command>` for shell or `→ Edit <path>` with diff
   preview for edit, footer `Allow once   Always allow   Reject`, colour-highlighted selection
   rather than reverse video or cursor glyph; MCP tools are unmeasured and refused).
