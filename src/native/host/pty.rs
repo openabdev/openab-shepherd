@@ -211,7 +211,9 @@ pub(crate) fn effective_uid() -> u32 {
 }
 
 /// In the child, after stdio is the slave: a new session, the slave as the
-/// controlling terminal, default signal dispositions and an empty mask.
+/// controlling terminal, on Linux `PR_SET_CHILD_SUBREAPER` so detached
+/// descendants reparent to this leader (#3), default signal dispositions and
+/// an empty mask.
 fn child_setup() -> io::Result<()> {
     // SAFETY: plain libc calls on this process; all are async-signal-safe.
     unsafe {
@@ -219,6 +221,10 @@ fn child_setup() -> io::Result<()> {
             return Err(io::Error::last_os_error());
         }
         if libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        #[cfg(target_os = "linux")]
+        if libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == -1 {
             return Err(io::Error::last_os_error());
         }
     }
