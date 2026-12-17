@@ -253,6 +253,32 @@ fn kill_ends_a_descendant_in_another_session(rig: &Rig) {
     );
 }
 
+/// On Linux, `PR_SET_CHILD_SUBREAPER` on the pane leader ensures a descendant that double-forks
+/// and calls `setsid` before any 250 ms process-table poll is reparented to the leader and ended
+/// by `kill` (#3).
+#[cfg(target_os = "linux")]
+fn kill_ends_a_descendant_that_double_forked_and_detached_before_poll(rig: &Rig) {
+    let pane = rig.sh(
+        "perl -MPOSIX -e 'my $p = fork(); die unless defined $p; exit 0 if $p; \
+         POSIX::setsid() != -1 or die; print \"gc:$$\\n\"; \
+         close STDIN; close STDOUT; close STDERR; sleep 60' & sleep 60",
+    );
+    rig.sink.wait_text(&pane.id, "gc:");
+    let text = rig.sink.text(&pane.id);
+    let gc: i32 = text
+        .split("gc:")
+        .nth(1)
+        .and_then(|rest| rest.trim().lines().next())
+        .and_then(|pid| pid.trim().parse().ok())
+        .unwrap_or_else(|| panic!("no grandchild pid in {text:?}"));
+    assert!(process_alive(gc), "the grandchild died early");
+    rig.host.kill(&pane.id, Duration::from_secs(2)).unwrap();
+    assert!(
+        gone_within(gc, Duration::from_secs(5)),
+        "{gc} outlived kill"
+    );
+}
+
 fn resize_is_seen_by_the_program(rig: &Rig) {
     let pane = rig.sh("read x; stty size");
     rig.host.resize(&pane.id, 100, 30).unwrap();
@@ -336,6 +362,11 @@ pub(super) const SCENARIOS: &[Scenario] = &[
     (
         "kill ends a descendant in another session",
         kill_ends_a_descendant_in_another_session,
+    ),
+    #[cfg(target_os = "linux")]
+    (
+        "kill ends a descendant that double-forked and detached before poll",
+        kill_ends_a_descendant_that_double_forked_and_detached_before_poll,
     ),
     (
         "resize is seen by the program",
