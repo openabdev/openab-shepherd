@@ -160,6 +160,12 @@ pub(crate) fn spawn(
             ))
         }
     };
+    #[cfg(target_os = "linux")]
+    let subreaper_pipe = open_subreaper_pipe();
+    #[cfg(target_os = "linux")]
+    let subreaper_err_fd = subreaper_pipe
+        .as_ref()
+        .map_or(-1, |(_, write_fd)| write_fd.as_raw_fd());
     let mut command = Command::new(argv0);
     command
         .args(&argv[1..])
@@ -172,6 +178,9 @@ pub(crate) fn spawn(
     // SAFETY: `child_setup` runs in the forked child before exec and calls
     // only async-signal-safe functions.
     unsafe {
+        #[cfg(target_os = "linux")]
+        command.pre_exec(move || child_setup(subreaper_err_fd));
+        #[cfg(not(target_os = "linux"))]
         command.pre_exec(child_setup);
     }
     let spawned = command.spawn();
@@ -187,6 +196,23 @@ pub(crate) fn spawn(
         };
         fail(kind, format!("native: spawn {argv0} failed: {err}"), &err)
     })?;
+    #[cfg(target_os = "linux")]
+    if let Some((read_fd, write_fd)) = subreaper_pipe {
+        drop(write_fd);
+        match read_subreaper_error(read_fd) {
+            Ok(Some(err)) => {
+                eprintln!(
+                    "openab-shepherd: native: {argv0}: PR_SET_CHILD_SUBREAPER failed: {err}; continuing without subreaper"
+                );
+            }
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!(
+                    "openab-shepherd: native: {argv0}: PR_SET_CHILD_SUBREAPER status read failed: {err}"
+                );
+            }
+        }
+    }
     Ok(Spawned {
         master,
         slave,
@@ -211,10 +237,12 @@ pub(crate) fn effective_uid() -> u32 {
 }
 
 /// In the child, after stdio is the slave: a new session, the slave as the
-/// controlling terminal, on Linux `PR_SET_CHILD_SUBREAPER` so detached
-/// descendants reparent to this leader (#3), default signal dispositions and
-/// an empty mask.
-fn child_setup() -> io::Result<()> {
+/// controlling terminal, on Linux best-effort `PR_SET_CHILD_SUBREAPER` so
+/// detached descendants reparent to this leader (#3) (fail-open: if `prctl`
+/// fails, report `errno` to `subreaper_err_fd` so the parent logs it and
+/// continue with pre-PR behavior), default signal dispositions and an empty
+/// mask.
+fn child_setup(#[cfg(target_os = "linux")] subreaper_err_fd: RawFd) -> io::Result<()> {
     // SAFETY: plain libc calls on this process; all are async-signal-safe.
     unsafe {
         if libc::setsid() == -1 {
@@ -224,11 +252,71 @@ fn child_setup() -> io::Result<()> {
             return Err(io::Error::last_os_error());
         }
         #[cfg(target_os = "linux")]
-        if libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == -1 {
-            return Err(io::Error::last_os_error());
-        }
+        set_child_subreaper(subreaper_err_fd);
     }
     default_signals()
+}
+
+/// Best-effort `PR_SET_CHILD_SUBREAPER` in the forked child before exec.
+/// Writes `errno` to `err_fd` on failure instead of aborting pane spawn.
+///
+/// # Safety
+/// Must only be called in the forked child before exec; calls only
+/// async-signal-safe libc functions.
+#[cfg(target_os = "linux")]
+unsafe fn set_child_subreaper(err_fd: RawFd) {
+    if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } == -1 {
+        let errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if err_fd >= 0 {
+            let bytes = errno.to_ne_bytes();
+            let _ = unsafe { libc::write(err_fd, bytes.as_ptr().cast(), bytes.len()) };
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn open_subreaper_pipe() -> Option<(OwnedFd, OwnedFd)> {
+    let mut fds = [-1; 2];
+    // SAFETY: `fds` is a valid 2-element out-array; `O_CLOEXEC` closes both ends on exec.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } == -1 {
+        let err = io::Error::last_os_error();
+        eprintln!("openab-shepherd: native: subreaper pipe failed: {err}");
+        return None;
+    }
+    // SAFETY: `pipe2` succeeded, so both descriptors are open and owned by us.
+    Some(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+#[cfg(target_os = "linux")]
+fn read_subreaper_error(read_fd: OwnedFd) -> io::Result<Option<io::Error>> {
+    let mut buf = [0u8; std::mem::size_of::<i32>()];
+    let mut filled = 0;
+    while filled < buf.len() {
+        // SAFETY: `buf[filled..]` is valid for `buf.len() - filled` bytes.
+        let n = unsafe {
+            libc::read(
+                read_fd.as_raw_fd(),
+                buf[filled..].as_mut_ptr().cast(),
+                buf.len() - filled,
+            )
+        };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if n == 0 {
+            break;
+        }
+        filled += n as usize;
+    }
+    if filled == buf.len() {
+        Ok(Some(io::Error::from_raw_os_error(i32::from_ne_bytes(buf))))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Default dispositions for the signals Shepherd handles and an empty mask.
@@ -487,5 +575,33 @@ pub(crate) fn wait_exit_signal(set: &libc::sigset_t) -> libc::c_int {
         if unsafe { libc::sigwait(set, &mut signal) } == 0 {
             return signal;
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subreaper_pipe_reports_none_when_write_end_closes() {
+        let (read_fd, write_fd) = open_subreaper_pipe().expect("pipe2");
+        drop(write_fd);
+        let err = read_subreaper_error(read_fd).expect("read");
+        assert!(err.is_none(), "expected None on EOF, got {err:?}");
+    }
+
+    #[test]
+    fn subreaper_pipe_reports_errno_when_written() {
+        let (read_fd, write_fd) = open_subreaper_pipe().expect("pipe2");
+        let bytes = libc::EPERM.to_ne_bytes();
+        // SAFETY: `bytes` is valid for `bytes.len()` bytes.
+        let written =
+            unsafe { libc::write(write_fd.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
+        assert_eq!(written, bytes.len() as isize);
+        drop(write_fd);
+        let err = read_subreaper_error(read_fd)
+            .expect("read")
+            .expect("expected Some(EPERM)");
+        assert_eq!(err.raw_os_error(), Some(libc::EPERM));
     }
 }
