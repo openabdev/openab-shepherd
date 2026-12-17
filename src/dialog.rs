@@ -534,6 +534,53 @@ mod measured_tests {
     }
 
     #[test]
+    fn refuses_every_unmeasured_or_unknown_tool_name() {
+        for tool in [
+            "use_aws",
+            "subagent",
+            "knowledge",
+            "todo",
+            "thinking",
+            "unknown_tool",
+        ] {
+            let screen = FS_WRITE_1.replace("fs_write → note.txt", &format!("{tool} → target"));
+            let err = parse(&screen).unwrap_err();
+            assert!(
+                err.contains(&format!("unsupported tool {tool:?}")),
+                "tool={tool}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_question_or_auth_like_non_approval_layouts() {
+        let question = "Choose a region?\n1. us-east-1\n2. us-west-2\n";
+        assert!(parse(question).is_err());
+
+        // Non-approval prompt that still contains "requires approval" and an allowlisted tool
+        // must fail at the options check (Continue/Cancel != Yes/Trust/No), not the tool check.
+        let allowlisted_auth = "\
+Authentication requires approval
+shell → login
+❯ Continue
+  Cancel
+";
+        let err = parse(allowlisted_auth).unwrap_err();
+        assert!(
+            !err.contains("unsupported tool") && !err.contains("no dialog"),
+            "expected layout/options refusal, got: {err}"
+        );
+
+        let auth_prompt = "\
+Authentication requires approval
+auth → login
+❯ Continue
+  Cancel
+";
+        assert!(parse(auth_prompt).is_err());
+    }
+
+    #[test]
     fn still_accepts_zero_or_extra_blank_lines_before_options() {
         let none = FS_WRITE_1.replace("fs_write → note.txt\n\n", "fs_write → note.txt\n");
         assert!(parse(&none).is_ok());

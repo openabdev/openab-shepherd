@@ -1634,7 +1634,12 @@ try to update itself at run time).
 - **Permission dialogs: text parsing, three agents.** `answer_dialog` parses the dialog
   from screen text, for the pane's agent. Kiro dialogs were measured on kiro-cli 3.3.0
   (V3 engine); shell dialogs were also measured on 3.1.0. Devin
-  is tested against the layouts measured on Devin CLI 3000.12.43 and 3000.12.57 for shell commands.
+  is tested against the layouts measured on Devin CLI 3000.12.43 and 3000.12.57 for shell commands
+  (`Allow` with scope selector / `Bypass mode` / `Deny` rows). OpenCode v2.2.7 is tested against its
+  measured `△ Permission required` layout (`$ <command>` for shell or `→ Edit <path>` with diff
+  preview for edit, footer `Allow once   Always allow   Reject`, colour-highlighted selection
+  rather than reverse video or cursor glyph; MCP tools are unmeasured; any layout outside the
+  measured shell/edit shapes is refused).
   Kiro on 3.3.0, parsed (tool name before the arrow must be `shell`, `fs_write`, `fs_read`,
   `mcp` or `web_fetch`; `answer_dialog` returns it as `tool`): `shell`, write of a new file or
   edit of an existing one (`fs_write`), read outside the workspace (`fs_read`; the dialog shows
